@@ -39,4 +39,4 @@ And all experiments are based on the following tasks
 
 ### S2. Off-policy SFT vs. DAgger
 
-### S3 Vanilla GRPO v.s. Demo-conditioned GRPO
+### S3. Vanilla GRPO v.s. Demo-conditioned GRPO
