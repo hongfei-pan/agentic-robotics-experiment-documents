@@ -8,6 +8,7 @@
 
 ## Purpose
 + Select one model, harness, and inference-settings combination that fits the available GPU for later SFT and RL.
++ Measure how much context remains for Unsloth QLoRA SFT after loading each model with Unsloth's official NF4 settings. Compare only Gemma 4 12B NF4 and Qwen3.8-27B NF4; evaluate training memory capacity, not fine-tuning quality.
 
 ## Central Questions
 + Do the models have language-conditioned manipulation abilities?
@@ -53,24 +54,8 @@ Use released checkpoints before our robot post-training. Load no local SFT or RL
 - Generation budget.
   - 8,192-token generation cap per model turn
   - 32,768-token total context limit. 
-  - Test result for reference: Context Length and GPU Memory
-    - [Inference stress-test results](../../vlm-qlora-lab/outputs/qwen38-context-capacity-20261205-GlnDgo/results.jsonl)
-    - local NF4 checkpoint on one 48 GB RTX 4090
-    - embedding offload and the default KV cache.
-    - Each request contained two 512 × 512 camera images and synthetic text history, and generated two tokens.
-    - Context length includes the processed input and those two output tokens.
-
-      | Total context tokens | Peak allocated (GiB) | Peak reserved (GiB) | Result |
-      | ---: | ---: | ---: | --- |
-      | 32,768 | 26.79 | 27.41 | Passed |
-      | 81,920 | 39.05 | 39.87 | Passed |
-      | 98,304 | 43.13 | 44.42 | Passed |
-      | 114,688 | — | — | OOM |
-      | 131,072 | — | — | OOM |
-
-    - The loaded checkpoint occupied **18.45 GiB** before inference. 
-    - The BF16 KV cache adds **64 KiB per token** across the full-attention layers. 
-    - Peak allocated memory grew by about **0.255 GiB per additional 1,024 tokens** between the successful long-context runs, including temporary memory used to process the prompt.
+  - See the [inference context results](evaluation-before-sft-on-libero-checklist.md#e2--inference-context-capacity) for measured context and GPU memory.
+  - The Qwen3.8 NF4 context probe used a 48 GB RTX 4090, embedding offload, the default KV cache, two 512 × 512 images and synthetic text history, and generated two tokens per request. The BF16 KV cache adds 64 KiB per token across the full-attention layers.
 
     > The earlier [QLoRA speed benchmark](../../../ExperimentWebpage/training-benchmark.html) used single-step samples averaging about 245 tokens, with a 1,024-token cap. In a separate [length test](../../vlm-qlora-lab/outputs/qwen38-memory-kernel-check-20261205-3OnRp1/phases.log) on one 48 GB RTX 4090 with gradient checkpointing off, 1,536 tokens fit and 2,048 ran out of memory. Long-context QLoRA is deferred until more GPU capacity is available.
 
@@ -141,6 +126,33 @@ Use the LIBERO-Spatial bowl-between-plate-and-ramekin task above as the anchor:
 
 Before freezing the list, verify that the selected LIBERO-Pro perturbations are officially valid.
 
+## Experiment 3 · Unsloth QLoRA SFT Context Capacity
+
+Compare only **Gemma 4 12B NF4** and **Qwen3.8-27B NF4** on the same 48 GB RTX 4090. This is a synthetic SFT memory probe, not a fine-tuning quality experiment.
+
+- Load the same checkpoints used above with Unsloth's model-specific `FastVisionModel` or `FastModel`, `load_in_4bit=True`, and `full_finetuning=False`.
+- Use Unsloth's standard QLoRA settings: LoRA rank and alpha 16, dropout 0, no bias adaptation, language attention and MLP adapters, no vision-layer adaptation, Unsloth gradient checkpointing, and 8-bit AdamW. Keep batch size and gradient accumulation at 1.
+- Reuse E2's two 512 × 512 images and synthetic text filler. Construct sequences of 1,024, 2,048, 4,096, 8,192, 16,384, 32,768, and 65,536 tokens and test them in ascending order.
+- At each point, run one complete forward, backward, and optimizer step with labels and `use_cache=False`. A point passes only if the full step completes. Stop at the first OOM.
+- Record base-model allocated memory, QLoRA-loaded allocated memory, peak allocated and reserved GPU memory, and elapsed time. Once per second, also sample host used/available/shared RAM, Swap, and process RSS into `resources.jsonl`; write each point's sampled peak host RAM, minimum available RAM, peak process RSS, and peak system/process CPU utilization into `results.jsonl`. System CPU utilization is normalized to 0–100%, while process CPU utilization may exceed 100% across multiple logical cores. Report the largest passing tested context and first observed OOM point. Do not interpret the synthetic loss or updated adapter as meaningful training results.
+
+## Experiment 4 · GRPO and PPO Context Capacity
+
+Measure **Gemma 4 12B NF4** and **Qwen3.8-27B NF4** under the E3 Unsloth QLoRA settings. These explicit one-step probes measure resource use, not RL quality. TRL 1.15 provides GRPO but not PPO; both algorithms use the same local probe harness, and PPO is not represented as a `PPOTrainer` result.
+
+- Use total context = prompt + 2 completion tokens, with rollout and training microbatch 1 and serial rollout/update. Rewards are synthetic. GRPO uses two serial completions and obtains reference log-probs by disabling the actor adapter on the shared base. PPO uses one completion, an independent NF4 QLoRA critic with a value head, and the shared actor base as reference.
+- A full pass requires actual rollout, old/reference/value computation, and update. If rollout OOMs, the probe may continue with a clearly labelled synthetic completion to measure update-only memory; that result is not a full pass.
+- Start from 1,024 known pass and 65,536 known failure. Run algorithms and models sequentially with a 48 GiB per-process host RAM limit and one-second resource sampling. For CUDA failures, accept the final boundary only when the last full-pass and first-failure peak allocated CUDA memory differ by at most 1 GiB; refine with smaller token steps if needed. Host RAM brackets of roughly 8 GiB are sufficient as a secondary reference. A reboot-interrupted point is unknown, not OOM.
+- Gemma results: GRPO **50,176 pass / 51,200 CUDA OOM** and PPO **37,888 pass / 38,912 CUDA OOM**, both at 1K resolution with allocated-memory gaps ≤1 GiB. Lower passing points for margin are 49,152 and 36,864.
+- Qwen results: GRPO **52,224 pass / 52,736 host RAM OOM** at 512-token resolution; lower passing point for margin is 51,200. Qwen PPO passed **16,384**, was interrupted by a system reboot at **20,480**, and next observed CUDA OOM at **24,576**. Its bisection remains incomplete and the interrupted point must not be counted as a failure.
+- See the checklist for per-point curves and raw-log links. These brackets apply only to 2-token completions and microbatch 1, not longer completions, larger batches, or RL quality.
+
+### Selected RL configuration · Qwen3.8-27B with a 50K context cap
+
+Use **Qwen3.8-27B NF4 with GRPO**, not PPO. The hard limit is **50,000 total tokens including prompt and completion**. Keep the E3 Unsloth QLoRA settings, two serial completions per group, rollout/training microbatch 1, one accumulated update across the two completions, serial rollout/reference/update, shared-base reference with adapters disabled, beta 0.04, and clipping epsilon 0.2. Reserve completion space within the 50K cap rather than appending completion tokens beyond it. PPO is excluded at this context because its tested Qwen full-pass point is only 16,384 tokens.
+
+For resource planning, interpolate only between the full-pass 49,152 and 51,200 points: expect roughly **38–41 GiB allocated GPU memory**, **40–43 GiB reserved**, **43.5 GiB system RAM**, and **about 38 GiB process RSS**. One update (two serial backward passes plus one optimizer step) is approximately **180 seconds or 3 minutes**. A complete two-token probe round takes about **320 seconds excluding model loading**. The subsequent PyRUA run completed **12/12 real-generation updates** at 50K with up to 512 completion tokens; warmed-up updates averaged about 151 seconds, peak process RSS was 44.427 GiB, and no OOM or restart occurred. Completion budgets above 512 tokens remain untested.
+
 ## Criteria
 
 1. **Task success and progress (model + harness + inference settings).**
@@ -151,12 +163,18 @@ Before freezing the list, verify that the selected LIBERO-Pro perturbations are 
   - Use measurements on the current GPU and the same inference environment across models.
   - For each model, record the checkpoint, quantization, and inference backend, then report peak allocated and reserved GPU memory against total context length, the largest passing context, and the first observed OOM point.
   - Use this capacity measurement solely to exclude models that cannot run on this machine.
-3. **Valid closed-loop task steps (model + harness).**
+3. **Unsloth QLoRA SFT memory and context capacity (model + training configuration).**
+  - Compare only Gemma 4 12B NF4 and Qwen3.8-27B NF4 under the matched E3 configuration.
+  - Report per-point training memory, the largest passing tested context, and the first observed OOM point. Do not make model-quality claims from this synthetic probe.
+4. **GRPO and PPO memory and context capacity (model + RL configuration).**
+  - Measure Gemma 4 12B NF4 and Qwen3.8-27B NF4. Separate rollout, old/reference/value, and update peaks and count only actual end-to-end runs as full passes.
+  - Report the largest full-pass context and first observed failure, distinguishing CUDA OOM, host RAM OOM, and interruption. Do not extrapolate to longer completions, larger batches, or training quality.
+5. **Valid closed-loop task steps (model + harness).**
   - Count one step each time the agent receives an observation and uses it to produce a valid control action that the environment executes.
   - Count the perception–control cycle once, regardless of how many native simulator steps the controller uses.
   - Observation-only turns and rejected actions add zero. Report the count per episode and prefer more valid steps when task progress and episode budgets are comparable.
 
-Screen models by inference memory and context capacity first. Compare task success, verified progress, and valid closed-loop task steps across configurations that use eligible models, then select one configuration for SFT and RL.
+Screen models by inference memory and context capacity first. Compare task success, verified progress, and valid closed-loop task steps across configurations that use eligible models, then select one configuration for SFT and RL. Use E3 separately to determine a feasible Unsloth QLoRA training context for the two NF4 candidates, and E4 to bound the tested GRPO/PPO configurations for both models.
 
 ## 细节补充
 > 当前结果记录仅包含 PyRUA-Lean；thinking-off 对照只运行 NF4 模型，BF16 thinking-off 组取消。
@@ -173,16 +191,6 @@ Screen models by inference memory and context capacity first. Compare task succe
   + 所以我们对于每个模型，都要测试它 关闭/开启 思考，以及 最高强度思考/最低强度思考 的性能
   + 如果思考强度降低，但是有效的交互轮次变多，那可能也是有意义的，尤其是经过SFT以后
 
-## 8,192-token PyRUA-Lean Comparison
+## Results
 
-Recorded while the remaining queue is running. Counts below are completed episodes so far, not a final comparison.
-
-### PyRUA-Lean `env-only` · 8,192 tokens per turn
-
-| Model | Quantization | Completed episodes | Environment successes |
-| --- | --- | ---: | ---: |
-| Qwen3.5-9B | BF16 | 9 | 0 |
-| Gemma 4 12B | BF16 | 9 | 1 (`Object 7`, trial 0) |
-| Qwen3.8-27B | NF4 | 9 | 2 (`Object 7` and `Spatial 0`, trial 0) |
-
-These early PyRUA successes confirm nonzero pick-and-place capability without robot SFT. See the [checklist](evaluation-before-sft-on-libero-checklist.md) for active run IDs, model precision, and E2 measurements. The final automatic update will replace partial counts in the checklist and `TASK_CHECKPOINT.md` when the queue finishes.
+See the checklist for [task evaluation (E1)](evaluation-before-sft-on-libero-checklist.md#e1--libero-task-evaluation) and [inference context capacity (E2)](evaluation-before-sft-on-libero-checklist.md#e2--inference-context-capacity).
